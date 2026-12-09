@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "id": "npc_inventory_tool",
+  "version": "${version}",
+  "name": "NPC Inventory Tool",
+  "description": "Adds /npcinv to inspect and change the inventory and equipment of Smart NPCs (and equipment of any living entity).",
+  "license": "MIT",
+  "environment": "*",
+  "entrypoints": {
+    "main": ["com.example.npcinv.NpcInventoryTool"]
+  },
+  "depends": {
+    "fabricloader": ">=0.16.14",
+    "minecraft": "1.21.1",
+    "java": ">=21",
+    "fabric-api": "*"
+  },
+  "suggests": {
+    "smart_npc": "*"
+  }
+}
