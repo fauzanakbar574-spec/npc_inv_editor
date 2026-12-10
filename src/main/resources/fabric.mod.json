@@ -3,13 +3,15 @@
   "id": "npc_inventory_tool",
   "version": "${version}",
   "name": "NPC Inventory Tool",
-  "description": "Adds /npcinv for Smart NPC inventories, and lets Smart NPCs with ODM gear launch toward titans.",
+  "description": "Adds /npcinv and /npcshift for Smart NPCs: inventory editing, ODM launching, friendly-unless-hit behavior, and titan transformation.",
   "license": "MIT",
   "environment": "*",
   "entrypoints": {
     "main": [
       "com.example.npcinv.NpcInventoryTool",
-      "com.example.npcinv.OdmNpcBehavior"
+      "com.example.npcinv.OdmNpcBehavior",
+      "com.example.npcinv.NpcFriendlyRule",
+      "com.example.npcinv.NpcTitanShift"
     ]
   },
   "depends": {
