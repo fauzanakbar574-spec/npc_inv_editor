@@ -18,7 +18,9 @@ import net.minecraft.text.Text;
 import net.minecraft.util.Identifier;
 import net.minecraft.util.hit.BlockHitResult;
 import net.minecraft.util.hit.HitResult;
+import net.minecraft.util.math.Box;
 import net.minecraft.util.math.Vec3d;
+import net.minecraft.world.Heightmap;
 import net.minecraft.world.RaycastContext;
 import net.minecraft.world.World;
 
@@ -33,37 +35,47 @@ import java.util.concurrent.ThreadLocalRandom;
 
 /**
  * Smart NPCs wearing Danny's AoT ODM gear grapple toward titans.
- * They hook nearby objects (blocks) to swing closer, then hook the titan's nape.
+ * - Evades when a titan tries to grab (eat) them, using a hook or a gas burst.
+ * - Picks the best block to hook (close to the nape, high up, behind the titan, away from its hands).
+ * - Hooks the nape from behind when it has a clear line.
  * Simulated hooks: a particle wire plus a pulling force. Does not use the real AoT hook system.
  */
 public class OdmNpcBehavior implements ModInitializer {
 
     private static final String AOT_NAMESPACE = "dannys-aot";
     private static final String TAG_SHIFTED = "npc_shifted";
+    private static final String TAG_TITAN_FORM = "npc_shift_titan";
 
     // ---- Easy to tune ----
     private static final double SEARCH_RANGE = 40.0;
     private static final double MAX_RANGE = 45.0;
     private static final double STOP_DISTANCE = 3.0;          // stop when this close to the nape
+    private static final double HOVER_DISTANCE = 6.0;         // hover (slow fall) this close to the nape
     private static final double FAR_HORIZONTAL = 6.0;         // need to move if farther than this
     private static final double MIN_HEIGHT_GAP = 4.0;         // or if this far below the nape
-    private static final double DIRECT_HOOK_RANGE = 22.0;     // hook the titan directly within this
-    private static final double ANCHOR_RANGE = 26.0;          // how far to look for objects
-    private static final int ANCHOR_SAMPLES = 16;
-    private static final int MAX_CHAIN = 3;                   // anchors before hooking the titan
+    private static final double DIRECT_HOOK_RANGE = 22.0;     // hook the nape directly within this
+    private static final double ANCHOR_RANGE = 26.0;          // how far to look for blocks
+    private static final int ANCHOR_SAMPLES = 16;             // rays toward the titan
+    private static final int HEIGHTMAP_SAMPLES = 10;          // highest blocks near the titan
+    private static final int MAX_CHAIN = 4;                   // anchors before hooking the nape
     private static final double RELEASE_DISTANCE = 3.0;
     private static final int HOOK_TICKS = 30;
+    private static final int EVADE_HOOK_TICKS = 22;
     private static final int HOOK_COOLDOWN = 8;
     private static final int ESCAPE_COOLDOWN = 40;
+    private static final int EVADE_COOLDOWN = 30;             // ticks between evades
+    private static final double DANGER_GAP = 4.5;             // titan this close and targeting us = danger
     private static final double PULL_ACCEL = 0.17;
     private static final double MAX_SPEED = 1.7;
     private static final float LOW_HEALTH_FRACTION = 0.35f;
     private static final float MAX_GAS = 100.0f;
     private static final float HOOK_COST = 10.0f;
+    private static final float BURST_COST = 15.0f;
+    private static final float HOVER_COST = 0.15f;
     private static final float GAS_REGEN_GROUND = 1.0f;
     private static final float GAS_REGEN_AIR = 0.05f;
 
-    private enum Phase { IDLE, ANCHOR, TITAN, ESCAPE }
+    private enum Phase { IDLE, ANCHOR, TITAN, ESCAPE, EVADE }
 
     private static final class State {
         float gas = MAX_GAS;
@@ -72,7 +84,9 @@ public class OdmNpcBehavior implements ModInitializer {
         LivingEntity titan;
         int ticksLeft;
         int cooldownUntil;
+        int evadeUntil;
         int chain;
+        String lastEvade = "none";
     }
 
     private static final Set<MobEntity> NPCS = new HashSet<>();
@@ -124,10 +138,15 @@ public class OdmNpcBehavior implements ModInitializer {
 
     private static void handle(MobEntity npc, ServerWorld world, int now) {
         State s = STATES.computeIfAbsent(npc, k -> new State());
-
-        // gas management
         s.gas = Math.min(MAX_GAS, s.gas + (npc.isOnGround() ? GAS_REGEN_GROUND : GAS_REGEN_AIR));
 
+        // 1) Danger first: a titan is grabbing us, or we were just hit.
+        LivingEntity threat = findThreat(npc, world, now);
+        if (threat != null && tryEvade(npc, world, s, threat, now)) {
+            return;
+        }
+
+        // 2) Keep following the current hook.
         if (s.phase != Phase.IDLE) {
             continueHook(npc, world, s, now);
             return;
@@ -138,19 +157,30 @@ public class OdmNpcBehavior implements ModInitializer {
             s.chain = 0;
             return;
         }
-        if (now < s.cooldownUntil) return;
-        if (s.gas < HOOK_COST) return;
 
         Vec3d from = handOf(npc);
         Vec3d nape = napeOf(titan);
         double dist = from.distanceTo(nape);
         if (dist > MAX_RANGE) return;
 
-        // survival: low health -> hook away from the titan
+        // Hover near the nape so the NPC can strike instead of falling away.
+        if (dist < HOVER_DISTANCE && !npc.isOnGround() && s.gas > 5.0f) {
+            Vec3d v = npc.getVelocity();
+            if (v.y < -0.1) {
+                npc.setVelocity(v.x, -0.1, v.z);
+                npc.velocityModified = true;
+            }
+            s.gas -= HOVER_COST;
+        }
+
+        if (now < s.cooldownUntil) return;
+        if (s.gas < HOOK_COST) return;
+
+        // Survival: low health -> hook away from the titan.
         if (npc.getHealth() < npc.getMaxHealth() * LOW_HEALTH_FRACTION) {
-            Vec3d away = bestAnchor(world, npc, from, nape, true);
+            Vec3d away = fleeAnchor(world, npc, from, nape);
             if (away != null) {
-                begin(world, s, Phase.ESCAPE, away, titan);
+                begin(world, s, Phase.ESCAPE, away, titan, HOOK_TICKS);
             }
             return;
         }
@@ -164,27 +194,27 @@ public class OdmNpcBehavior implements ModInitializer {
 
         boolean clear = hasClearLine(world, npc, from, nape);
         if (clear && (dist <= DIRECT_HOOK_RANGE || s.chain >= MAX_CHAIN)) {
-            begin(world, s, Phase.TITAN, nape, titan);
+            begin(world, s, Phase.TITAN, nape, titan, HOOK_TICKS);
             return;
         }
         if (s.chain < MAX_CHAIN) {
-            Vec3d anchor = bestAnchor(world, npc, from, nape, false);
+            Vec3d anchor = approachAnchor(world, npc, from, nape, titan);
             if (anchor != null) {
                 s.chain++;
-                begin(world, s, Phase.ANCHOR, anchor, titan);
+                begin(world, s, Phase.ANCHOR, anchor, titan, HOOK_TICKS);
                 return;
             }
         }
         if (clear) {
-            begin(world, s, Phase.TITAN, nape, titan);
+            begin(world, s, Phase.TITAN, nape, titan, HOOK_TICKS);
         }
     }
 
-    private static void begin(ServerWorld world, State s, Phase phase, Vec3d anchor, LivingEntity titan) {
+    private static void begin(ServerWorld world, State s, Phase phase, Vec3d anchor, LivingEntity titan, int ticks) {
         s.phase = phase;
         s.anchor = anchor;
         s.titan = titan;
-        s.ticksLeft = HOOK_TICKS;
+        s.ticksLeft = ticks;
         s.gas -= HOOK_COST;
         world.spawnParticles(ParticleTypes.CRIT, anchor.x, anchor.y, anchor.z, 12, 0.2, 0.2, 0.2, 0.1);
     }
@@ -206,11 +236,14 @@ public class OdmNpcBehavior implements ModInitializer {
         double d = toTarget.length();
         if (d < RELEASE_DISTANCE || s.ticksLeft-- <= 0) {
             if (s.phase == Phase.TITAN) s.chain = 0;
-            endHook(s, now, s.phase == Phase.ESCAPE ? ESCAPE_COOLDOWN : HOOK_COOLDOWN);
+            int cd = s.phase == Phase.ESCAPE ? ESCAPE_COOLDOWN
+                    : s.phase == Phase.EVADE ? 6 : HOOK_COOLDOWN;
+            endHook(s, now, cd);
             return;
         }
 
-        Vec3d vel = npc.getVelocity().add(toTarget.normalize().multiply(PULL_ACCEL));
+        double accel = s.phase == Phase.EVADE ? PULL_ACCEL * 1.6 : PULL_ACCEL;
+        Vec3d vel = npc.getVelocity().add(toTarget.normalize().multiply(accel));
         if (npc.isOnGround()) {
             vel = vel.add(0.0, 0.35, 0.0);   // pop off the ground
         }
@@ -233,14 +266,184 @@ public class OdmNpcBehavior implements ModInitializer {
         s.cooldownUntil = now + cooldown;
     }
 
+    // ------------------------------------------------------------------ danger and evading
+
+    /** Returns a titan that is about to hurt us, or null. */
+    private static LivingEntity findThreat(MobEntity npc, ServerWorld world, int now) {
+        boolean hurt = npc.hurtTime > 0;
+        if (!hurt && (now + npc.getId()) % 2 != 0) return null;
+
+        List<LivingEntity> titans = world.getEntitiesByClass(
+                LivingEntity.class,
+                npc.getBoundingBox().expand(30.0),
+                e -> e.isAlive() && isTitan(e));
+
+        LivingEntity nearest = null;
+        double nearestGap = Double.MAX_VALUE;
+        for (LivingEntity t : titans) {
+            double gap = boxGap(npc, t);
+            if (gap < nearestGap) {
+                nearestGap = gap;
+                nearest = t;
+            }
+            if (isGrabbingMe(t, npc)) return t;
+            if (t instanceof MobEntity tm && tm.getTarget() == npc
+                    && gap < DANGER_GAP && ThreadLocalRandom.current().nextInt(6) == 0) {
+                return t;
+            }
+        }
+        if (hurt && nearest != null && nearestGap < 12.0) return nearest;
+        return null;
+    }
+
+    /** Titans expose isEating() and getEatingTargetId() while they grab someone to eat. */
+    private static boolean isGrabbingMe(LivingEntity titan, MobEntity npc) {
+        Object eating = call(titan, "isEating");
+        if (!(eating instanceof Boolean b) || !b) return false;
+        Object id = call(titan, "getEatingTargetId");
+        if (id instanceof Integer i) {
+            return i == npc.getId();
+        }
+        return boxGap(npc, titan) < 8.0;   // eating, but target unknown: be careful if close
+    }
+
+    private static Object call(Object o, String name) {
+        try {
+            return o.getClass().getMethod(name).invoke(o);
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            return null;
+        }
+    }
+
+    private static boolean tryEvade(MobEntity npc, ServerWorld world, State s, LivingEntity titan, int now) {
+        if (now < s.evadeUntil) return false;
+
+        Vec3d from = handOf(npc);
+        Vec3d tpos = titan.getPos();
+        Vec3d away = new Vec3d(from.x - tpos.x, 0.0, from.z - tpos.z);
+        ThreadLocalRandom r = ThreadLocalRandom.current();
+        if (away.lengthSquared() < 0.01) {
+            away = new Vec3d(r.nextDouble(-1, 1), 0.0, r.nextDouble(-1, 1));
+        }
+        away = away.normalize();
+        double sign = r.nextBoolean() ? 1.0 : -1.0;
+        Vec3d side = new Vec3d(-away.z * sign, 0.0, away.x * sign);
+        Vec3d dir = away.multiply(0.6).add(side.multiply(0.8)).add(0.0, 0.5, 0.0).normalize();
+
+        Vec3d anchor = evadeAnchor(world, npc, from, titan, dir);
+        if (anchor != null && s.gas >= HOOK_COST) {
+            begin(world, s, Phase.EVADE, anchor, titan, EVADE_HOOK_TICKS);
+            s.chain = 0;
+            s.evadeUntil = now + EVADE_COOLDOWN;
+            s.lastEvade = "hook";
+            return true;
+        }
+        if (s.gas >= BURST_COST) {
+            Vec3d v = dir.multiply(1.3).add(0.0, 0.45, 0.0);
+            npc.setVelocity(v);
+            npc.velocityModified = true;
+            npc.fallDistance = 0.0f;
+            s.gas -= BURST_COST;
+            s.phase = Phase.IDLE;
+            s.anchor = null;
+            s.evadeUntil = now + EVADE_COOLDOWN;
+            s.cooldownUntil = now + 6;
+            s.lastEvade = "burst";
+            world.spawnParticles(ParticleTypes.CLOUD, npc.getX(), npc.getY() + 0.5, npc.getZ(), 14, 0.3, 0.3, 0.3, 0.04);
+            return true;
+        }
+        return false;
+    }
+
+    /** A block far from the titan's hands, to the side and up, to swing away to. */
+    private static Vec3d evadeAnchor(ServerWorld world, MobEntity npc, Vec3d from, LivingEntity titan, Vec3d dir) {
+        Box tb = titan.getBoundingBox();
+        ThreadLocalRandom r = ThreadLocalRandom.current();
+        Vec3d best = null;
+        double bestScore = -Double.MAX_VALUE;
+        for (int i = 0; i < 12; i++) {
+            Vec3d d = dir.add(r.nextDouble(-0.5, 0.5), r.nextDouble(-0.1, 0.6), r.nextDouble(-0.5, 0.5)).normalize();
+            Vec3d end = from.add(d.multiply(ANCHOR_RANGE));
+            BlockHitResult hit = world.raycast(new RaycastContext(
+                    from, end, RaycastContext.ShapeType.COLLIDER, RaycastContext.FluidHandling.NONE, npc));
+            if (hit.getType() != HitResult.Type.BLOCK) continue;
+
+            Vec3d p = hit.getPos();
+            if (p.distanceTo(from) < 4.0) continue;
+            double gap = pointGap(tb, p);
+            if (gap < 8.0) continue;   // too close to the titan's reach
+            double score = gap + Math.min(p.y - npc.getY(), 8.0) * 0.3;
+            if (score > bestScore) {
+                bestScore = score;
+                best = p;
+            }
+        }
+        return best;
+    }
+
     // ------------------------------------------------------------------ choosing hooks
 
-    /** Finds a block to hook: closer to the nape (or farther away when escaping), and preferably higher. */
-    private static Vec3d bestAnchor(ServerWorld world, MobEntity npc, Vec3d from, Vec3d nape, boolean away) {
+    /** Picks the best block to swing from toward the nape. */
+    private static Vec3d approachAnchor(ServerWorld world, MobEntity npc, Vec3d from, Vec3d nape, LivingEntity titan) {
         double base = from.distanceTo(nape);
-        Vec3d dir = (away ? from.subtract(nape) : nape.subtract(from)).normalize();
+        Vec3d dir = nape.subtract(from).normalize();
         ThreadLocalRandom r = ThreadLocalRandom.current();
+        Box tb = titan.getBoundingBox();
+        Vec3d fwd = forwardOf(titan);
+        Vec3d tpos = titan.getPos();
 
+        List<Vec3d> candidates = new ArrayList<>();
+
+        // 1) rays toward the nape with random spread
+        for (int i = 0; i < ANCHOR_SAMPLES; i++) {
+            Vec3d d = dir.add(r.nextDouble(-0.7, 0.7), r.nextDouble(-0.2, 0.9), r.nextDouble(-0.7, 0.7)).normalize();
+            Vec3d end = from.add(d.multiply(ANCHOR_RANGE));
+            BlockHitResult hit = world.raycast(new RaycastContext(
+                    from, end, RaycastContext.ShapeType.COLLIDER, RaycastContext.FluidHandling.NONE, npc));
+            if (hit.getType() == HitResult.Type.BLOCK) {
+                candidates.add(hit.getPos());
+            }
+        }
+
+        // 2) the highest blocks around the titan (rooftops, trees, walls next to it)
+        for (int i = 0; i < HEIGHTMAP_SAMPLES; i++) {
+            double ang = r.nextDouble(Math.PI * 2.0);
+            double rad = 5.0 + r.nextDouble(12.0);
+            int x = (int) Math.floor(nape.x + Math.cos(ang) * rad);
+            int z = (int) Math.floor(nape.z + Math.sin(ang) * rad);
+            int topY = world.getTopY(Heightmap.Type.MOTION_BLOCKING, x, z);
+            candidates.add(new Vec3d(x + 0.5, topY - 0.5, z + 0.5));
+        }
+
+        Vec3d best = null;
+        double bestScore = -Double.MAX_VALUE;
+        for (Vec3d p : candidates) {
+            double d = p.distanceTo(from);
+            if (d < 5.0 || d > ANCHOR_RANGE + 8.0) continue;
+
+            double toNape = p.distanceTo(nape);
+            if (toNape > base - 3.0) continue;                       // must make progress
+            if (!hasClearLine(world, npc, from, p)) continue;        // must be able to reach it
+
+            double score = -toNape + Math.min(p.y - npc.getY(), 12.0) * 0.5;
+            if (pointGap(tb, p) < 4.0) score -= 25.0;                // stay out of the titan's hands
+            Vec3d rel = new Vec3d(p.x - tpos.x, 0.0, p.z - tpos.z);
+            if (rel.lengthSquared() > 0.01 && fwd.dotProduct(rel.normalize()) < -0.2) {
+                score += 6.0;                                        // behind the titan
+            }
+            if (score > bestScore) {
+                bestScore = score;
+                best = p;
+            }
+        }
+        return best;
+    }
+
+    /** A block far from the titan, for fleeing when health is low. */
+    private static Vec3d fleeAnchor(ServerWorld world, MobEntity npc, Vec3d from, Vec3d nape) {
+        double base = from.distanceTo(nape);
+        Vec3d dir = from.subtract(nape).normalize();
+        ThreadLocalRandom r = ThreadLocalRandom.current();
         Vec3d best = null;
         double bestScore = -Double.MAX_VALUE;
         for (int i = 0; i < ANCHOR_SAMPLES; i++) {
@@ -249,21 +452,12 @@ public class OdmNpcBehavior implements ModInitializer {
             BlockHitResult hit = world.raycast(new RaycastContext(
                     from, end, RaycastContext.ShapeType.COLLIDER, RaycastContext.FluidHandling.NONE, npc));
             if (hit.getType() != HitResult.Type.BLOCK) continue;
-
             Vec3d p = hit.getPos();
-            if (p.distanceTo(from) < 5.0) continue;   // too close to be worth a hook
+            if (p.distanceTo(from) < 5.0) continue;
             double toNape = p.distanceTo(nape);
-
-            double score;
-            if (away) {
-                if (toNape < base + 4.0) continue;
-                score = toNape;
-            } else {
-                if (toNape > base - 4.0) continue;
-                score = -toNape + Math.min(p.y - npc.getY(), 12.0) * 0.5;
-            }
-            if (score > bestScore) {
-                bestScore = score;
+            if (toNape < base + 4.0) continue;
+            if (toNape > bestScore) {
+                bestScore = toNape;
                 best = p;
             }
         }
@@ -284,6 +478,30 @@ public class OdmNpcBehavior implements ModInitializer {
             Vec3d p = from.add(delta.multiply((double) i / steps));
             world.spawnParticles(ParticleTypes.END_ROD, p.x, p.y, p.z, 1, 0.0, 0.0, 0.0, 0.0);
         }
+    }
+
+    // ------------------------------------------------------------------ geometry
+
+    private static double boxGap(Entity a, Entity b) {
+        Box x = a.getBoundingBox();
+        Box y = b.getBoundingBox();
+        double gx = Math.max(0.0, Math.max(x.minX - y.maxX, y.minX - x.maxX));
+        double gy = Math.max(0.0, Math.max(x.minY - y.maxY, y.minY - x.maxY));
+        double gz = Math.max(0.0, Math.max(x.minZ - y.maxZ, y.minZ - x.maxZ));
+        return Math.sqrt(gx * gx + gy * gy + gz * gz);
+    }
+
+    private static double pointGap(Box b, Vec3d p) {
+        double gx = Math.max(0.0, Math.max(b.minX - p.x, p.x - b.maxX));
+        double gy = Math.max(0.0, Math.max(b.minY - p.y, p.y - b.maxY));
+        double gz = Math.max(0.0, Math.max(b.minZ - p.z, p.z - b.maxZ));
+        return Math.sqrt(gx * gx + gy * gy + gz * gz);
+    }
+
+    /** The direction the titan is facing, flat. */
+    private static Vec3d forwardOf(LivingEntity titan) {
+        double rad = Math.toRadians(titan.getYaw());
+        return new Vec3d(-Math.sin(rad), 0.0, Math.cos(rad));
     }
 
     // ------------------------------------------------------------------ titans
@@ -320,8 +538,13 @@ public class OdmNpcBehavior implements ModInitializer {
         return best;
     }
 
+    /** The back of the titan's neck. */
     private static Vec3d napeOf(LivingEntity titan) {
-        return new Vec3d(titan.getX(), titan.getY() + titan.getHeight() * 0.85, titan.getZ());
+        Vec3d f = forwardOf(titan);
+        double back = titan.getWidth() * 0.3;
+        return new Vec3d(titan.getX() - f.x * back,
+                titan.getY() + titan.getHeight() * 0.85,
+                titan.getZ() - f.z * back);
     }
 
     private static Vec3d handOf(MobEntity npc) {
@@ -335,8 +558,10 @@ public class OdmNpcBehavior implements ModInitializer {
                 && !id.getPath().contains("bobber");
     }
 
+    /** A wild titan. Titan forms of NPC shifters are allies and do not count. */
     private static boolean isTitan(Entity e) {
         if (e == null) return false;
+        if (e.getCommandTags().contains(TAG_TITAN_FORM)) return false;
         Identifier id = Registries.ENTITY_TYPE.getId(e.getType());
         if (!id.getNamespace().equals(AOT_NAMESPACE)) return false;
         String p = id.getPath();
@@ -372,12 +597,14 @@ public class OdmNpcBehavior implements ModInitializer {
             String titanInfo = titan == null
                     ? "no titan within " + (int) SEARCH_RANGE + " blocks"
                     : Registries.ENTITY_TYPE.getId(titan.getType()) + " at "
-                            + String.format("%.1f", npc.distanceTo(titan)) + " blocks";
+                            + String.format("%.1f", npc.distanceTo(titan)) + " blocks"
+                            + (isGrabbingMe(titan, npc) ? " (GRABBING!)" : "");
             say(src, "- " + npc.getName().getString()
                     + " | wearsOdm=" + wearsOdmGear(npc)
                     + " | gas=" + (s == null ? "full" : String.valueOf(Math.round(s.gas)))
                     + " | phase=" + (s == null ? "IDLE" : s.phase.name())
                     + " | chain=" + (s == null ? 0 : s.chain)
+                    + " | lastEvade=" + (s == null ? "none" : s.lastEvade)
                     + " | nearest titan: " + titanInfo);
         }
         return 1;
