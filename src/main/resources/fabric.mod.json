@@ -3,11 +3,14 @@
   "id": "npc_inventory_tool",
   "version": "${version}",
   "name": "NPC Inventory Tool",
-  "description": "Adds /npcinv to inspect and change the inventory and equipment of Smart NPCs (and equipment of any living entity).",
+  "description": "Adds /npcinv for Smart NPC inventories, and lets Smart NPCs with ODM gear launch toward titans.",
   "license": "MIT",
   "environment": "*",
   "entrypoints": {
-    "main": ["com.example.npcinv.NpcInventoryTool"]
+    "main": [
+      "com.example.npcinv.NpcInventoryTool",
+      "com.example.npcinv.OdmNpcBehavior"
+    ]
   },
   "depends": {
     "fabricloader": ">=0.16.14",
@@ -16,6 +19,7 @@
     "fabric-api": "*"
   },
   "suggests": {
-    "smart_npc": "*"
+    "smart_npc": "*",
+    "dannys-aot": "*"
   }
 }
