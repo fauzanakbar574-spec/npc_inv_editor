@@ -14,6 +14,7 @@ import net.minecraft.command.argument.EntityArgumentType;
 import net.minecraft.entity.Entity;
 import net.minecraft.entity.EntityType;
 import net.minecraft.entity.LivingEntity;
+import net.minecraft.entity.MovementType;
 import net.minecraft.entity.SpawnReason;
 import net.minecraft.entity.mob.HostileEntity;
 import net.minecraft.entity.mob.MobEntity;
@@ -28,6 +29,8 @@ import net.minecraft.server.world.ServerWorld;
 import net.minecraft.text.Text;
 import net.minecraft.util.Identifier;
 import net.minecraft.util.math.BlockPos;
+import net.minecraft.util.math.MathHelper;
+import net.minecraft.util.math.Vec3d;
 
 import java.lang.reflect.Method;
 import java.util.ArrayList;
@@ -43,8 +46,9 @@ import java.util.function.Predicate;
 
 /**
  * Smart NPCs can absorb spinal fluid (syringes) and turn into Danny's AoT titans.
- * The NPC hides while a titan of the chosen type fights for it. The titan is friendly to
- * players unless a player hits it.
+ * The NPC hides while a titan of the chosen type fights for it. Shifter titans have no AI of
+ * their own (they are built to be ridden), so this class walks and attacks for them.
+ * The titan is friendly to players unless a player hits it.
  *
  * Commands (op only):
  *   /npcshift list [npc]
@@ -64,8 +68,10 @@ public class NpcTitanShift implements ModInitializer {
     private static final long CALM_TICKS = 300L;              // revert after 15 s without enemies
     private static final long COOLDOWN_TICKS = 1200L;         // 1 minute between shifts
     private static final long PROVOKED_TICKS = 1200L;         // hostile to a player for 60 s after a hit
+    private static final long ATTACK_INTERVAL = 30L;          // ticks between attacks
     private static final double ENEMY_RANGE = 28.0;
     private static final double TRIGGER_RANGE = 25.0;
+    private static final double FOLLOW_DISTANCE = 14.0;       // follow the nearest player beyond this
     private static final float LOW_HEALTH_FRACTION = 0.4f;
 
     private static final Set<String> SHIFTERS = Set.of(
@@ -75,15 +81,35 @@ public class NpcTitanShift implements ModInitializer {
             "fritz_titan");
     private static final Set<String> EXTRA_PURE = Set.of("sawney", "lucky_dodo", "connie_father");
 
+    private record Ability(String method, double minDist, double maxDist, long cooldown) {}
+
+    private static final Map<String, List<Ability>> ABILITIES = Map.of(
+            "attack_titan", List.of(new Ability("triggerRoar", 0, 25, 400)),
+            "colossal_titan", List.of(
+                    new Ability("triggerSteamAbility", 0, 22, 500),
+                    new Ability("triggerKickAbility", 0, 14, 160)),
+            "beast_titan", List.of(new Ability("triggerRockGrab", 9, 35, 300)));
+
     private static final class Form {
         final Entity titan;
         final long start;
+        final String path;
         long lastEnemy;
+        long lastAttack;
+        long lastProgressCheck;
+        double checkX;
+        double checkZ;
+        boolean stuck;
+        final Map<String, Long> used = new HashMap<>();
 
-        Form(Entity titan, long start) {
+        Form(Entity titan, long start, String path) {
             this.titan = titan;
             this.start = start;
+            this.path = path;
             this.lastEnemy = start;
+            this.lastProgressCheck = start;
+            this.checkX = titan.getX();
+            this.checkZ = titan.getZ();
         }
     }
 
@@ -137,7 +163,6 @@ public class NpcTitanShift implements ModInitializer {
 
         ServerTickEvents.END_SERVER_TICK.register(server -> {
             int ticks = server.getTicks();
-            if (ticks % 2 != 0) return;
             long now = server.getOverworld().getTime();
 
             for (MobEntity npc : new ArrayList<>(NPCS)) {
@@ -217,9 +242,13 @@ public class NpcTitanShift implements ModInitializer {
             revert(npc, world, f, now);
             return;
         }
-        npc.requestTeleport(titan.getX(), titan.getY(), titan.getZ());
-
+        if (now % 2 == 0) {
+            npc.requestTeleport(titan.getX(), titan.getY(), titan.getZ());
+        }
         if (!(titan instanceof MobEntity tm)) return;
+        titan.fallDistance = 0.0f;
+
+        // --- choose a target
         LivingEntity t = tm.getTarget();
         if (t instanceof PlayerEntity p && !isProvoked(npc, p, now)) {
             tm.setTarget(null);
@@ -229,7 +258,10 @@ public class NpcTitanShift implements ModInitializer {
             tm.setTarget(null);
             t = null;
         }
-        if (t == null || !t.isAlive()) {
+        if (t != null && !t.isAlive()) {
+            t = null;
+        }
+        if (t == null && now % 10 == 0) {
             LivingEntity enemy = findEnemy(world, titan);
             if (enemy != null) {
                 tm.setTarget(enemy);
@@ -239,8 +271,107 @@ public class NpcTitanShift implements ModInitializer {
                 }
             }
         }
-        if (t != null && t.isAlive()) {
+        if (t != null) {
             f.lastEnemy = now;
+        }
+
+        // --- titans with their own AI (pure / abnormal) move by themselves, unless they get stuck
+        boolean manual = SHIFTERS.contains(f.path) || f.stuck;
+        if (!manual) {
+            checkStuck(f, tm, t, now);
+            return;
+        }
+
+        // --- shifter titans have no AI: walk and fight for them
+        if (t != null) {
+            chaseAndFight(tm, f, t, now);
+        } else {
+            followPlayer(world, tm);
+        }
+    }
+
+    private static void checkStuck(Form f, MobEntity tm, LivingEntity t, long now) {
+        if (now - f.lastProgressCheck < 60) return;
+        double moved = Math.hypot(tm.getX() - f.checkX, tm.getZ() - f.checkZ);
+        if (t != null && moved < 0.5 && tm.distanceTo(t) > tm.getWidth() + 4.0) {
+            f.stuck = true;
+        }
+        f.lastProgressCheck = now;
+        f.checkX = tm.getX();
+        f.checkZ = tm.getZ();
+    }
+
+    private static void chaseAndFight(MobEntity tm, Form f, LivingEntity t, long now) {
+        double dx = t.getX() - tm.getX();
+        double dz = t.getZ() - tm.getZ();
+        double flat = Math.sqrt(dx * dx + dz * dz);
+        double reach = tm.getWidth() * 0.5 + t.getWidth() * 0.5 + 2.5;
+
+        face(tm, dx, dz);
+        if (flat > reach) {
+            walk(tm, dx, dz, flat);
+        } else if (now - f.lastAttack >= ATTACK_INTERVAL) {
+            f.lastAttack = now;
+            if (!invoke(tm, "triggerAttack")) {
+                try {
+                    tm.tryAttack(t);
+                } catch (RuntimeException ignored) {
+                    // titan has no attack damage attribute
+                }
+            }
+        }
+        useAbilities(tm, f, flat, now);
+    }
+
+    private static void followPlayer(ServerWorld world, MobEntity tm) {
+        PlayerEntity player = world.getClosestPlayer(tm, 60.0);
+        if (player == null) return;
+        double dx = player.getX() - tm.getX();
+        double dz = player.getZ() - tm.getZ();
+        double flat = Math.sqrt(dx * dx + dz * dz);
+        if (flat > FOLLOW_DISTANCE) {
+            face(tm, dx, dz);
+            walk(tm, dx, dz, flat);
+        }
+    }
+
+    private static void face(MobEntity tm, double dx, double dz) {
+        float yaw = (float) (MathHelper.atan2(dz, dx) * 180.0 / Math.PI) - 90.0f;
+        tm.setYaw(yaw);
+        tm.setBodyYaw(yaw);
+        tm.setHeadYaw(yaw);
+    }
+
+    private static void walk(MobEntity tm, double dx, double dz, double flat) {
+        double speed = Math.min(0.9, 0.25 + tm.getHeight() * 0.015);   // blocks per tick
+        Vec3d step = new Vec3d(dx / flat * speed, -0.5, dz / flat * speed);
+        tm.move(MovementType.SELF, step);
+        if (tm.horizontalCollision) {
+            tm.move(MovementType.SELF, new Vec3d(0.0, 0.8, 0.0));   // climb over small obstacles
+        }
+    }
+
+    private static void useAbilities(MobEntity tm, Form f, double flat, long now) {
+        List<Ability> list = ABILITIES.get(f.path);
+        if (list == null) return;
+        for (Ability a : list) {
+            if (flat < a.minDist() || flat > a.maxDist()) continue;
+            Long last = f.used.get(a.method());
+            if (last != null && now - last < a.cooldown()) continue;
+            boolean ok = invoke(tm, a.method());
+            f.used.put(a.method(), now);   // also on failure, so a missing method is not retried every tick
+            if (ok) return;
+        }
+    }
+
+    /** Calls a public no-argument method by name, so AoT is not needed at compile time. */
+    private static boolean invoke(Entity e, String name) {
+        try {
+            Method m = e.getClass().getMethod(name);
+            m.invoke(e);
+            return true;
+        } catch (ReflectiveOperationException | RuntimeException ex) {
+            return false;
         }
     }
 
@@ -270,7 +401,7 @@ public class NpcTitanShift implements ModInitializer {
         npc.setAiDisabled(true);
         npc.setSilent(true);
 
-        FORMS.put(npc, new Form(titan, now));
+        FORMS.put(npc, new Form(titan, now, path));
         TITAN_TO_NPC.put(titan.getUuid(), npc);
 
         world.spawnParticles(ParticleTypes.EXPLOSION, npc.getX(), npc.getY() + 1.0, npc.getZ(), 3, 0.5, 0.5, 0.5, 0.0);
